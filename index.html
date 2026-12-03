@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How ResNet works</title>
+<link rel="icon" href="data:,">
+<style>
+  /* palette, type and deck engine from raven-slides */
+  :root {
+    --ink: #0c0f13; --card: #1e242c; --raised: #28303a; --line: rgba(255,255,255,.09); --wire: #6b7682;
+    --text: #f3f5f7; --dim: #a1aab3; --faint: #8a939c;
+    --teal: #3fd0ae; --amber: #ffb547; --red: #ff5a52; --purple: #a26bff; --purple-hi: #b98bff;
+    --sans: "Segoe UI Variable Display", "Segoe UI", "Inter", system-ui, sans-serif;
+    --mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font-family: var(--sans); color: var(--text); }
+
+  #stage { position: absolute; left: 50%; top: 50%; width: 1600px; height: 900px; transform-origin: 0 0; overflow: hidden;
+    background: radial-gradient(1200px 700px at 50% 120%, #1a222b 0%, var(--ink) 60%); }
+  .slide { position: absolute; inset: 0 0 56px; display: none; flex-direction: column; padding: 44px 72px 18px; }
+  .slide.on { display: flex; animation: fade .3s ease both; }
+  .slide.on .head, .slide.on .fill > *, .slide.on .cite { animation: rise .6s cubic-bezier(.2,.7,.2,1) backwards; }
+  .slide.on .fill > *:nth-child(2) { animation-delay: .1s; } .slide.on .cite { animation-delay: .4s; }
+  @keyframes fade { from { opacity: 0; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(16px); } }
+  .slide::after { content: ''; position: absolute; inset: 0; pointer-events: none; z-index: -1; background: radial-gradient(900px 520px at 100% 0%, rgba(162,107,255,.10), transparent 70%); }
+
+  .kicker { font: 600 22px/1 var(--mono); letter-spacing: .18em; text-transform: uppercase; color: var(--purple-hi); margin: 0 0 12px; display: flex; align-items: center; gap: 12px; }
+  .kicker::before { content: ""; width: 14px; height: 14px; border: 2px solid currentColor; border-radius: 50%; box-shadow: inset 0 0 0 3px var(--ink), inset 0 0 0 7px currentColor; }
+  h2 { font: 700 58px/1.06 var(--sans); letter-spacing: -.02em; margin: 0 0 24px; }
+  h2 em { font-style: normal; color: var(--teal); } h2 em.r { color: var(--red); }
+  .head { flex: none; }
+  .fill { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; gap: 40px; }
+  .col { flex-direction: column; }
+  .lead { font: 30px/1.4 var(--sans); margin: 0; }
+  .dim { color: var(--dim); } .t { color: var(--teal); } .p { color: var(--purple-hi); } .a { color: var(--amber); }
+  .cite { position: absolute; left: 72px; right: 72px; bottom: 8px; font: 18px/1.35 var(--sans); color: var(--dim); }
+
+  /* press-through: [data-r="n"] stays on from press n; [data-on="a b"] is on only at those presses (paint) */
+  [data-r], [data-on] { opacity: 0; transition: opacity .5s ease; }
+  [data-r].in, [data-on].in { opacity: 1; }
+  /* a line that draws itself when it turns on (needs pathLength="1") */
+  .rv { stroke-dasharray: 1; stroke-dashoffset: 1; transition: opacity .2s, stroke-dashoffset .9s ease-out; }
+  .in.rv, .in .rv { stroke-dashoffset: 0; }
+  .draw { stroke-dasharray: 1; }
+  .slide.on .draw { animation: draw 1.4s ease-out backwards; }
+  @keyframes draw { from { stroke-dashoffset: 1; } }
+
+  /* ---------- diagram vocabulary: a layer, the data path, the shortcut, the add ---------- */
+  svg { display: block; overflow: visible; flex: none; }
+  svg text { font-family: var(--mono); fill: var(--text); text-anchor: middle; dominant-baseline: central; }
+  .bx { fill: var(--card); stroke: #4a5562; stroke-width: 2; }
+  .ln { fill: none; stroke: var(--wire); stroke-width: 3; stroke-linejoin: round; }
+  .sk { fill: none; stroke: var(--teal); stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+  .plus circle { fill: #10151a; stroke: var(--teal); stroke-width: 3; }
+  .plus path { fill: none; stroke: var(--teal); stroke-width: 3; stroke-linecap: round; }
+  .dot { fill: #fff; filter: drop-shadow(0 0 8px var(--teal)); }
+  .lb { font: 600 22px var(--mono); fill: var(--dim); }
+  .tx { font: 600 28px var(--sans); }
+  .io { font: 700 46px var(--sans); }
+  .cap { font: 600 24px var(--mono); fill: var(--dim); }
+  .s { text-anchor: start; } .e { text-anchor: end; }
+  .ft { fill: var(--teal); } .fp { fill: var(--purple-hi); } .fa { fill: var(--amber); }
+
+  /* ---------- charts ---------- */
+  .nm { font: 600 30px var(--sans); text-anchor: end; }
+  .yr { font: 500 20px var(--mono); fill: var(--dim); text-anchor: end; }
+  .val { font: 700 30px var(--sans); text-anchor: start; }
+  .val tspan, .u { font: 500 22px var(--mono); fill: var(--dim); }
+  .u { text-anchor: start; }
+  .val.e, .u.e { text-anchor: end; }
+  .ax { fill: none; stroke: #3a4552; stroke-width: 2; }
+  .cv { fill: none; stroke-width: 5; stroke-linecap: round; }
+  .c-r { stroke: var(--red); } .c-t { stroke: var(--teal); }
+  .pt { stroke: var(--ink); stroke-width: 2; } .pt.c-r { fill: var(--red); stroke: var(--ink); } .pt.c-t { fill: var(--teal); stroke: var(--ink); }
+  .hero { font: 800 76px var(--sans); fill: var(--teal); text-anchor: start; letter-spacing: -.02em; }
+  .wipe[data-r] { opacity: 1; clip-path: inset(0 100% 0 0); transition: clip-path 1.4s cubic-bezier(.2,.7,.2,1); }
+  .wipe[data-r].in { clip-path: inset(0); }
+
+  /* ---------- 1 title ---------- */
+  .title { justify-content: center; padding-left: 110px; }
+  .title > * { position: relative; }
+  .title h1 { font: 900 190px/.9 var(--sans); letter-spacing: -.05em; margin: 0; }
+  .title h1 span { color: var(--purple); }
+  .title .sub { font: 400 40px/1.25 var(--sans); margin: 22px 0 44px; max-width: 700px; }
+  .title .meta { font: 20px/1.6 var(--mono); color: var(--dim); letter-spacing: .06em; }
+  .title .motif { position: absolute; right: 72px; top: 290px; width: 600px; height: auto; }
+
+  /* ---------- slides ---------- */
+  #s-worse .note { width: 330px; }
+  #s-vanish .loss { fill: none; stroke: var(--amber); stroke-width: 2; }
+  #s-vanish .dot { fill: var(--amber); filter: drop-shadow(0 0 8px var(--amber)); }
+  .eq .r { color: var(--red); }
+  #s-idea .fx { transition: opacity .5s; } #s-idea[data-step="2"] .fx { opacity: .3; }
+  .eq { font: 700 60px/1 var(--sans); letter-spacing: -.01em; display: flex; align-items: flex-start; gap: 18px; }
+  .eq .k { position: relative; }
+  .eq small { position: absolute; left: 50%; top: 100%; transform: translateX(-50%); margin-top: 16px; font: 600 18px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+  #s-why .eq { margin-bottom: 40px; }
+  #s-why .loss { fill: none; stroke: var(--amber); stroke-width: 2; }
+  #s-why .dot { filter: drop-shadow(0 0 8px var(--amber)); fill: var(--amber); }
+  #s-why .dot.f { filter: drop-shadow(0 0 8px var(--purple)); fill: var(--purple-hi); }
+  #s-net .thin { stroke-width: 2.5; } #s-net .dash { stroke-dasharray: 5 6; }
+  .guide { fill: none; stroke: #2a323b; stroke-width: 2; }
+  .chips { display: flex; gap: 14px; }
+  .chips span { font: 600 24px/1 var(--mono); padding: 14px 22px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+  .thanks { align-items: center; justify-content: center; text-align: center; gap: 30px; }
+  .thanks .eq { font-size: 150px; font-weight: 800; letter-spacing: -.03em; gap: 34px; }
+  .thanks h1 { font: 700 54px/1 var(--sans); margin: 30px 0 0; color: var(--dim); }
+
+  /* ---------- bottom HUD ---------- */
+  #hud { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; background: linear-gradient(transparent, rgba(0,0,0,.6)); border-top: 1px solid var(--line);
+    display: flex; align-items: center; padding: 0 24px; gap: 20px; font: 18px/1 var(--mono); color: var(--dim); }
+  #sec { color: var(--purple-hi); text-transform: uppercase; letter-spacing: .14em; width: 220px; }
+  #track { flex: 1; display: flex; gap: 6px; height: 34px; }
+  #track i { flex: 1; cursor: pointer; position: relative; }
+  #track i::after { content: ''; position: absolute; left: 0; right: 0; top: 14px; height: 6px; border-radius: 3px; background: var(--raised); transition: background .3s; }
+  #track i.seen::after { background: rgba(63,208,174,.4); } #track i.now::after { background: var(--teal); }
+  #popen { cursor: pointer; } #clock.warn { color: var(--amber); } #clock.over { color: var(--red); }
+
+  /* ---------- script window (?presenter) and silent previews (?embed) ---------- */
+  body.presenter #stage, body.presenter #hud, body.embed #hud { display: none; }
+  #presenter { position: fixed; inset: 0; display: grid; grid-template-rows: auto 1fr auto; background: #111316; color: var(--text); font-family: var(--sans); --pfs: 28px; }
+  #presenter header { display: flex; align-items: center; gap: 24px; padding: 12px 22px; border-bottom: 1px solid var(--line); }
+  #presenter .pnum { font: 600 15px var(--mono); color: var(--dim); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #presenter .pnum b { color: var(--text); font-size: 20px; }
+  #presenter .pclock { display: flex; align-items: baseline; gap: 10px; font-family: var(--mono); }
+  #p-elapsed { font-size: 40px; font-weight: 700; } #p-elapsed.warn { color: var(--amber); } #p-elapsed.over { color: var(--red); }
+  #presenter .of { color: var(--dim); font-size: 18px; }
+  #p-pace { font-size: 15px; padding: 4px 8px; border-radius: 4px; margin-left: 8px; }
+  #p-pace.ok { color: var(--teal); } #p-pace.late { color: var(--ink); background: var(--red); } #p-pace.early { color: var(--amber); }
+  #presenter .pbtns { display: flex; gap: 8px; }
+  #presenter button { background: #1c1f24; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; cursor: pointer; font: 14px var(--sans); }
+  #presenter button:hover { border-color: var(--dim); }
+  #presenter main { position: relative; display: grid; grid-template-columns: 1fr 420px; grid-template-rows: minmax(0, 1fr); min-height: 0; }
+  /* teleprompter: the whole talk in one column; the current paragraph sits on the reading line (the arrow) */
+  #p-script { overflow: auto; padding: 0 40px 0 60px; font-size: var(--pfs); line-height: 1.5; }
+  #p-script::before { content: ''; display: block; height: 26vh; } #p-script::after { content: ''; display: block; height: 70vh; }
+  #p-script h4 { margin: 1.4em 0 .7em; font: 600 14px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--faint); cursor: pointer; }
+  #p-script h4.now { color: var(--amber); } #p-script h4:hover { color: var(--text); }
+  #p-script p { margin: 0 0 .5em; max-width: 34em; transition: color .25s; }
+  #p-script p.done { color: #5d636b; } #p-script p.todo { color: #8d939a; } #p-script p.now { color: var(--text); }
+  #p-script p.edited { border-left: 3px solid var(--amber); padding-left: 10px; margin-left: -13px; }
+  #p-script .stage { color: var(--dim); font-style: italic; }
+  #p-script .click { display: inline-block; font: 600 12px/1 var(--mono); letter-spacing: .14em; color: var(--amber); border: 1px solid var(--amber); border-radius: 3px; padding: 5px 7px; margin: 0 0 .7em; }
+  #p-script .click.done { opacity: .35; }
+  #presenter.editing #p-script p { outline: 1px dashed rgba(255,255,255,.15); outline-offset: 4px; }
+  #p-guide { position: absolute; left: 22px; top: calc(26vh - 70px + var(--pfs) * .75 - 9px); border: 9px solid transparent; border-left: 14px solid var(--amber); pointer-events: none; }
+  #presenter aside { border-left: 1px solid var(--line); padding: 14px 18px; overflow: auto; font: 15px/1.45 var(--sans); color: var(--dim); }
+  #presenter .plabel { font: 600 12px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--faint); margin: 14px 0 8px; }
+  #presenter .plabel:first-child { margin-top: 0; }
+  #presenter .pv { position: relative; width: 100%; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #000; }
+  #presenter .pv iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; pointer-events: none; }
+  #presenter .pkeys { font-size: 13px; }
+  #presenter footer { display: flex; align-items: center; gap: 14px; padding: 10px 22px; border-top: 1px solid var(--line); }
+  #p-bar { flex: 1; height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--teal) var(--p, 0%), var(--raised) var(--p, 0%)); }
+  #p-alone { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); background: var(--amber); color: var(--ink); font: 600 15px var(--sans); padding: 8px 14px; border-radius: 6px; }
+
+  /* print: one page per slide, each at its last press. Chrome: Ctrl+P, Save as PDF, margins None, background graphics on */
+  @media print {
+    @page { size: 1600px 900px; margin: 0; }
+    html, body { overflow: visible; height: auto; background: var(--ink); }
+    #stage { position: static; transform: none !important; height: auto; overflow: visible; background: var(--ink); }
+    #hud, .dot { display: none; }
+    .slide { display: flex !important; position: relative; height: 900px; inset: auto; page-break-after: always; break-after: page; overflow: hidden; animation: none !important;
+      background: radial-gradient(1200px 700px at 50% 120%, #1a222b 0%, var(--ink) 60%); }
+    .slide * { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <!-- arrowheads and layer ticks shared by every diagram -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 1L10 5L0 9z" fill="#6b7682"/></marker>
+    <marker id="ah-t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="18" markerHeight="18" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 1L10 5L0 9z" fill="#3fd0ae"/></marker>
+    <pattern id="tk40" width="40" height="8" patternUnits="userSpaceOnUse"><rect width="28" height="8" fill="#6b7682"/></pattern>
+    <pattern id="tk7" width="7" height="8" patternUnits="userSpaceOnUse"><rect width="4.5" height="8" fill="#6b7682"/></pattern>
+    <pattern id="tk7t" width="7" height="8" patternUnits="userSpaceOnUse"><rect width="4.5" height="8" fill="#3fd0ae"/></pattern>
+  </defs></svg>
+
+  <!-- 1 · TITLE -->
+  <section class="slide title" data-sec="ResNet" id="s-title">
+    <svg class="motif" viewBox="0 0 680 380" aria-hidden="true">
+      <path id="m-route" d="M10 270 H80 V110 Q80 70 120 70 H530 Q570 70 570 110 V270 H650" fill="none"/>
+      <path class="ln" d="M10 270 H650" marker-end="url(#ah)"/>
+      <rect class="bx" x="150" y="210" width="140" height="120" rx="14"/><rect class="bx" x="340" y="210" width="140" height="120" rx="14"/>
+      <path class="sk" d="M80 270 V110 Q80 70 120 70 H530 Q570 70 570 110 V238" marker-end="url(#ah-t)"/>
+      <g class="plus" transform="translate(570 270)"><circle r="28"/><path d="M-13 0H13M0-13V13"/></g>
+      <circle class="dot" r="9"><animateMotion dur="3.2s" repeatCount="indefinite"><mpath href="#m-route"/></animateMotion></circle>
+    </svg>
+    <div class="kicker">Deep residual learning · 2015</div>
+    <h1>ResNet<span>.</span></h1>
+    <p class="sub">How one shortcut made very deep networks trainable</p>
+    <div class="meta">HE · ZHANG · REN · SUN &nbsp;|&nbsp; MICROSOFT RESEARCH &nbsp;|&nbsp; CVPR 2016</div>
+  </section>
+
+  <!-- 2 · WHY IT MATTERS: ILSVRC winners against the human estimate -->
+  <section class="slide" data-sec="Setup" id="s-human">
+    <div class="head"><div class="kicker">Why ResNet matters</div><h2>The first ImageNet winner to beat <em>humans</em></h2></div>
+    <div class="fill">
+      <svg viewBox="0 0 1400 520" width="1400" height="520" role="img" aria-label="ImageNet challenge winners, top-5 error: 2010 28.2%, 2011 25.8%, AlexNet 2012 16.4%, ZFNet 2013 11.7%, VGG 2014 7.3%, GoogLeNet 2014 6.7%, ResNet 2015 3.6%, 2016 3.0%, SENet 2017 2.3%. Human estimate 5.1%. ResNet is the first winner below the human line.">
+        <path class="ax" d="M80 440 H1360"/>
+        <g fill="#4a5562">
+          <rect x="115" y="64" width="90" height="376" rx="4"/><rect x="255" y="96" width="90" height="344" rx="4"/>
+          <rect x="395" y="221" width="90" height="219" rx="4"/><rect x="535" y="284" width="90" height="156" rx="4"/>
+          <rect x="675" y="343" width="90" height="97" rx="4"/><rect x="815" y="351" width="90" height="89" rx="4"/>
+        </g>
+        <text class="tx" x="160" y="42">28.2</text><text class="tx" x="300" y="74">25.8</text><text class="tx" x="440" y="199">16.4</text>
+        <text class="tx" x="580" y="262">11.7</text><text class="tx" x="720" y="321">7.3</text><text class="tx" x="860" y="329">6.7</text>
+        <text class="lb" x="160" y="470">2010</text><text class="lb" x="300" y="470">2011</text><text class="lb" x="440" y="470">2012</text>
+        <text class="lb" x="580" y="470">2013</text><text class="lb" x="720" y="470">2014</text><text class="lb" x="860" y="470">2014</text>
+        <text class="lb" x="160" y="502">Lin et al</text><text class="lb" x="300" y="502">Sánchez</text><text class="lb" x="440" y="502">AlexNet</text>
+        <text class="lb" x="580" y="502">ZFNet</text><text class="lb" x="720" y="502">VGG</text><text class="lb" x="860" y="502">GoogLeNet</text>
+        <!-- human estimate: 5.1% -->
+        <path d="M80 372 H1360" fill="none" stroke="var(--amber)" stroke-width="3" stroke-dasharray="10 8"/>
+        <text class="lb s" x="1100" y="350" style="fill:var(--amber)">human ≈ 5.1%</text>
+        <g data-r="1">
+          <rect x="955" y="392" width="90" height="48" rx="4" fill="var(--teal)"/>
+          <text class="tx ft" x="1000" y="345">3.6</text>
+          <text class="lb ft" x="1000" y="470">2015</text><text class="lb ft" x="1000" y="502">ResNet</text>
+          <g opacity=".45">
+            <rect x="1095" y="400" width="90" height="40" rx="4" fill="var(--teal)"/><rect x="1235" y="409" width="90" height="31" rx="4" fill="var(--teal)"/>
+            <text class="lb" x="1140" y="470">2016</text><text class="lb" x="1280" y="470">2017</text>
+            <text class="lb" x="1140" y="502">Trimps</text><text class="lb" x="1280" y="502">SENet</text>
+          </g>
+        </g>
+      </svg>
+    </div>
+    <div class="cite">ImageNet challenge (ILSVRC) winners, top-5 error %. Human ≈ 5.1% is one trained annotator's estimate (Russakovsky et al. 2015). After Stanford CS231n.</div>
+  </section>
+
+  <!-- 3 · DEPTH WAS WINNING -->
+  <section class="slide" data-sec="Setup" id="s-depth">
+    <div class="head"><div class="kicker">The setup</div><h2>Deeper networks kept <em>winning</em></h2></div>
+    <div class="fill">
+      <svg viewBox="0 0 1340 500" width="1340" height="500" role="img" aria-label="ImageNet networks by depth: AlexNet 8 layers, 16.4% error. VGG 19 layers, 7.3%. GoogLeNet 22 layers, 6.7%.">
+        <text class="nm" x="215" y="43">AlexNet</text><text class="yr" x="215" y="77">2012</text>
+        <rect x="240" y="20" width="308" height="70" rx="6" fill="url(#tk40)"/>
+        <text class="val" x="572" y="43">8 layers</text><text class="u" x="572" y="77">16.4% error</text>
+        <text class="nm" x="215" y="173">VGG</text><text class="yr" x="215" y="207">2014</text>
+        <rect x="240" y="150" width="748" height="70" rx="6" fill="url(#tk40)"/>
+        <text class="val" x="1012" y="173">19 layers</text><text class="u" x="1012" y="207">7.3% error</text>
+        <text class="nm" x="215" y="303">GoogLeNet</text><text class="yr" x="215" y="337">2014</text>
+        <rect x="240" y="280" width="868" height="70" rx="6" fill="url(#tk40)"/>
+        <text class="val" x="1132" y="303">22 layers</text><text class="u" x="1132" y="337">6.7% error</text>
+        <g data-r="1">
+          <text class="nm" x="215" y="445">?</text>
+          <rect x="240" y="410" width="1090" height="70" rx="6" fill="none" stroke="#6b7682" stroke-width="2" stroke-dasharray="10 9"/>
+          <text class="tx" x="785" y="445" style="fill:var(--dim)">just add more layers?</text>
+        </g>
+      </svg>
+    </div>
+    <div class="cite">ImageNet challenge (ILSVRC), top-5 error. VGG placed second in 2014.</div>
+  </section>
+
+  <!-- 4 · THEN DEEPER GOT WORSE -->
+  <section class="slide" data-sec="Problem" id="s-worse">
+    <div class="head"><div class="kicker">The problem</div><h2>Then more layers made it <em class="r">worse</em></h2></div>
+    <div class="fill">
+      <svg viewBox="0 0 1000 480" width="1000" height="480" role="img" aria-label="Sketch: training error over time. The 56-layer network ends with higher training error than the 20-layer network.">
+        <path class="ax" d="M70 20 V430 H820"/>
+        <text class="lb s" x="70" y="462">training time →</text>
+        <text class="lb" transform="translate(36 225) rotate(-90)">training error</text>
+        <path class="cv c-r draw" pathLength="1" d="M82 40 C190 230 420 268 800 285"/>
+        <path class="cv c-t draw" pathLength="1" d="M82 60 C180 318 410 360 800 372"/>
+        <text class="val" x="822" y="285">56 layers</text>
+        <text class="val" x="822" y="372">20 layers</text>
+      </svg>
+      <p class="lead note" data-r="1">This is <b>training</b> error.<br><span class="dim">So it is not overfitting.</span></p>
+    </div>
+    <div class="cite">Sketch after He et al. 2015, Fig. 1 (plain networks on CIFAR-10).</div>
+  </section>
+
+  <!-- 5 · THE CAUSE: the gradient shrinks at every layer on the way back -->
+  <section class="slide" data-sec="Problem" id="s-vanish">
+    <div class="head"><div class="kicker">The cause</div><h2>The gradient <em class="r">fades</em> on the way back</h2></div>
+    <div class="fill col" style="gap:44px">
+      <svg viewBox="0 0 1340 330" width="1340" height="330" role="img" aria-label="A chain of eight layers ending in the loss. The gradient travels back from the loss; the bar under each layer shows its gradient, shrinking toward the first layer.">
+        <path class="ln" d="M60 80 H1220" marker-end="url(#ah)"/>
+        <text class="io ft" x="30" y="80">x</text>
+        <g><rect class="bx" x="150" y="40" width="95" height="80" rx="12"/><rect x="172.5" y="306" width="50" height="4" rx="4" fill="var(--amber)"/><rect class="bx" x="285" y="40" width="95" height="80" rx="12"/><rect x="307.5" y="303" width="50" height="7" rx="4" fill="var(--amber)"/><rect class="bx" x="420" y="40" width="95" height="80" rx="12"/><rect x="442.5" y="298" width="50" height="12" rx="4" fill="var(--amber)"/><rect class="bx" x="555" y="40" width="95" height="80" rx="12"/><rect x="577.5" y="291" width="50" height="19" rx="4" fill="var(--amber)"/><rect class="bx" x="690" y="40" width="95" height="80" rx="12"/><rect x="712.5" y="278" width="50" height="32" rx="4" fill="var(--amber)"/><rect class="bx" x="825" y="40" width="95" height="80" rx="12"/><rect x="847.5" y="256" width="50" height="54" rx="4" fill="var(--amber)"/><rect class="bx" x="960" y="40" width="95" height="80" rx="12"/><rect x="982.5" y="220" width="50" height="90" rx="4" fill="var(--amber)"/><rect class="bx" x="1095" y="40" width="95" height="80" rx="12"/><rect x="1117.5" y="160" width="50" height="150" rx="4" fill="var(--amber)"/></g>
+        <rect class="loss" x="1228" y="52" width="110" height="56" rx="28"/><text class="lb fa" x="1283" y="80">loss</text>
+        <text class="lb fa e" x="1335" y="22">← gradient</text>
+        <circle class="dot" r="8"><animateMotion dur="3s" repeatCount="indefinite" path="M1220 80 H60"/><animate attributeName="opacity" dur="3s" repeatCount="indefinite" values="1;0"/></circle>
+        <text class="lb s" x="10" y="276">gradient</text><text class="lb s" x="10" y="304">size</text>
+      </svg>
+      <div class="eq" data-r="1"><span>∂L/∂x</span><span>=</span><span class="k p">small<small>layer 56</small></span><span>×</span><span class="k p">small<small>layer 55</small></span><span>×</span><span>…</span><span>≈</span><span class="r">0</span></div>
+    </div>
+    <div class="cite">Illustration. He et al. argue batch norm already keeps their plain nets' gradients from vanishing, yet the deeper net still trains worse (Sec. 1, 4.1).</div>
+  </section>
+
+  <!-- 6 · THE IDEA: the residual block, three presses -->
+  <section class="slide" data-sec="Idea" id="s-idea">
+    <div class="head"><div class="kicker">The idea</div><h2>Don't learn the output. Learn the <em>change</em>.</h2></div>
+    <div class="fill">
+      <svg viewBox="0 0 1360 400" width="1360" height="400" role="img" aria-label="A residual block: the input x skips around two layers and is added to their output, giving F(x) + x">
+        <path id="idea-route" d="M90 270 H180 V120 Q180 80 220 80 H860 Q900 80 900 120 V270 H1070" fill="none"/>
+        <path class="ln" d="M90 270 H1075" marker-end="url(#ah)"/>
+        <g class="fx">
+          <rect class="bx" x="300" y="215" width="170" height="110" rx="14"/><text class="lb" x="385" y="270">layer</text>
+          <rect class="bx" x="560" y="215" width="170" height="110" rx="14"/><text class="lb" x="645" y="270">layer</text>
+        </g>
+        <path class="sk rv" data-r="1" pathLength="1" d="M180 270 V120 Q180 80 220 80 H860 Q900 80 900 120 V238" marker-end="url(#ah-t)"/>
+        <text class="lb ft" data-r="1" x="540" y="48">shortcut</text>
+        <g class="plus" data-r="1" transform="translate(900 270)"><circle r="28"/><path d="M-13 0H13M0-13V13"/></g>
+        <text class="io ft" x="50" y="270">x</text>
+        <text class="io s" data-on="0" x="1100" y="270">H(x)</text>
+        <text class="io s" data-on="1" x="1100" y="270"><tspan class="fp">F(x)</tspan> + <tspan class="ft">x</tspan></text>
+        <text class="io s ft" data-on="2" x="1100" y="270">x</text>
+        <text class="cap" data-on="0" x="515" y="372">learn the whole output</text>
+        <text class="cap" data-on="1" x="515" y="372">learn only the change: <tspan class="fp">F(x)</tspan></text>
+        <text class="cap" data-on="2" x="515" y="372">nothing to change? <tspan class="fp">F(x) = 0</tspan></text>
+        <circle class="dot" r="9" data-on="2"><animateMotion dur="2.4s" repeatCount="indefinite"><mpath href="#idea-route"/></animateMotion></circle>
+      </svg>
+    </div>
+  </section>
+
+  <!-- 7 · WHY IT WORKS: the shortcuts unrolled into one straight road -->
+  <section class="slide" data-sec="Idea" id="s-why">
+    <div class="head"><div class="kicker">Why it works</div><h2>The shortcuts form a <em>straight road</em></h2></div>
+    <div class="fill col" style="gap:56px">
+      <svg viewBox="0 0 1360 280" width="1360" height="280" role="img" aria-label="Four residual blocks in a row. The shortcuts line up into one straight path from the input to the loss; the gradient travels back along it, and part of it also goes back through each block's layers and rejoins the path.">
+        <path class="sk" d="M70 90 H1212" marker-end="url(#ah-t)"/>
+        <text class="io ft" x="35" y="90">x</text>
+        <g id="rb">
+          <path class="ln" d="M130 90 V230 H170 M300 230 H340 V118" marker-end="url(#ah)"/>
+          <rect class="bx" x="170" y="195" width="130" height="70" rx="12"/><text class="lb" x="235" y="230">F</text>
+          <g class="plus" transform="translate(340 90)"><circle r="22"/><path d="M-10 0H10M0-10V10"/></g>
+        </g>
+        <use href="#rb" x="270"/><use href="#rb" x="540"/><use href="#rb" x="810"/>
+        <rect class="loss" x="1232" y="62" width="110" height="56" rx="28"/><text class="lb fa" x="1287" y="90">loss</text>
+        <text class="lb fa e" x="1205" y="44">← gradient</text>
+        <circle class="dot" r="8"><animateMotion dur="3s" repeatCount="indefinite" path="M1212 90 H70"/></circle>
+        <circle class="dot" r="8"><animateMotion dur="3s" begin="-1.5s" repeatCount="indefinite" path="M1212 90 H70"/></circle>
+        <circle class="dot f" r="7"><animateMotion dur="3.74s" begin="-0s" repeatCount="indefinite" path="M1212 90 H340 V230 H130 V90 H70"/></circle>
+        <circle class="dot f" r="7"><animateMotion dur="3.74s" begin="-0.94s" repeatCount="indefinite" path="M1212 90 H610 V230 H400 V90 H70"/></circle>
+        <circle class="dot f" r="7"><animateMotion dur="3.74s" begin="-1.87s" repeatCount="indefinite" path="M1212 90 H880 V230 H670 V90 H70"/></circle>
+        <circle class="dot f" r="7"><animateMotion dur="3.74s" begin="-2.8s" repeatCount="indefinite" path="M1212 90 H1150 V230 H940 V90 H70"/></circle>
+      </svg>
+      <div class="eq" data-r="1"><span>∂L/∂x</span><span>=</span><span>∂L/∂y</span><span>·</span><span>(</span><span class="k a">1<small>shortcut</small></span><span>+</span><span class="k p">∂F/∂x<small>layers</small></span><span>)</span></div>
+    </div>
+  </section>
+
+  <!-- 8 · THE BLOCK: basic, then bottleneck -->
+  <section class="slide" data-sec="Architecture" id="s-block">
+    <div class="head"><div class="kicker">The block</div><h2>One block: a few layers and a <em>shortcut</em></h2></div>
+    <div class="fill">
+      <svg viewBox="0 0 1360 440" width="1360" height="440" role="img" aria-label="Two block designs. Basic: two 3 by 3 convolutions. Bottleneck: a 1 by 1 convolution that squeezes, a 3 by 3, and a 1 by 1 that expands.">
+        <path class="ln" d="M40 230 H620" marker-end="url(#ah)"/>
+        <rect class="bx" x="130" y="170" width="140" height="120" rx="14"/><text class="tx" x="200" y="230">3×3</text>
+        <rect class="bx" x="330" y="170" width="140" height="120" rx="14"/><text class="tx" x="400" y="230">3×3</text>
+        <path class="sk" d="M85 230 V100 Q85 70 115 70 H520 Q550 70 550 100 V198" marker-end="url(#ah-t)"/>
+        <g class="plus" transform="translate(550 230)"><circle r="26"/><path d="M-12 0H12M0-12V12"/></g>
+        <text class="tx" x="320" y="372">Basic</text><text class="lb" x="320" y="412">ResNet-18 · 34</text>
+        <g data-r="1">
+          <path class="ln" d="M740 230 H1335" marker-end="url(#ah)"/>
+          <polygon class="bx" points="820,150 930,192 930,268 820,310"/><text class="tx" x="872" y="230">1×1</text>
+          <rect class="bx" x="970" y="192" width="80" height="76" rx="10"/><text class="tx" x="1010" y="230" style="font-size:24px">3×3</text>
+          <polygon class="bx" points="1090,192 1200,150 1200,310 1090,268"/><text class="tx" x="1148" y="230">1×1</text>
+          <path class="sk" d="M780 230 V100 Q780 70 810 70 H1235 Q1265 70 1265 100 V198" marker-end="url(#ah-t)"/>
+          <g class="plus" transform="translate(1265 230)"><circle r="26"/><path d="M-12 0H12M0-12V12"/></g>
+          <text class="lb" x="872" y="336">squeeze</text><text class="lb" x="1148" y="336">expand</text>
+          <text class="tx" x="1010" y="372">Bottleneck</text><text class="lb" x="1010" y="412">ResNet-50 · 101 · 152</text>
+        </g>
+      </svg>
+    </div>
+  </section>
+
+  <!-- 9 · THE NETWORK: ResNet-34, blocks drawn by the script below -->
+  <section class="slide" data-sec="Architecture" id="s-net">
+    <div class="head"><div class="kicker">The network</div><h2>Stack 16 blocks: <em>ResNet-34</em></h2></div>
+    <div class="fill col">
+      <svg viewBox="0 0 1420 400" width="1420" height="400" role="img" aria-label="ResNet-34: a first convolution, then four stages of 3, 4, 6 and 3 blocks with 64, 128, 256 and 512 channels, then pooling and one fully connected layer">
+        <path class="ln" d="M64 170 H1392" marker-end="url(#ah)"/>
+        <rect class="bx" x="10" y="143" width="54" height="54" rx="6"/><text class="lb" x="37" y="118">image</text>
+        <rect class="bx" x="86" y="60" width="44" height="220" rx="8"/><text class="lb" x="108" y="318">stem</text>
+        <g id="net-blocks"></g>
+        <rect class="bx" x="1150" y="140" width="44" height="60" rx="8"/><rect class="bx" x="1210" y="110" width="44" height="120" rx="8"/>
+        <text class="lb" x="1202" y="318">head</text><text class="lb s" x="1270" y="138">1000 classes</text>
+      </svg>
+      <p class="lead" data-r="1">Each stage: <b>half the size, twice the channels</b>.</p>
+    </div>
+  </section>
+
+  <!-- 10 · RESULT: plain gets worse with depth, ResNet gets better -->
+  <section class="slide" data-sec="Results" id="s-result">
+    <div class="head"><div class="kicker">The result</div><h2>With shortcuts, <em>deeper wins</em> again</h2></div>
+    <div class="fill">
+      <svg viewBox="0 0 1000 500" width="1000" height="500" role="img" aria-label="ImageNet top-1 error. Plain network: 27.9% at 18 layers, 28.5% at 34 layers. ResNet: 27.9% at 18 layers, 25.0% at 34 layers.">
+        <path class="guide" d="M250 50 V440 M700 50 V440"/>
+        <text class="lb" x="250" y="474">18 layers</text><text class="lb" x="700" y="474">34 layers</text>
+        <text class="val e" x="224" y="148">27.9%</text>
+        <path class="cv c-r draw" pathLength="1" d="M250 146 L700 103"/>
+        <circle class="pt c-r" cx="250" cy="146" r="9"/><circle class="pt c-r" cx="700" cy="103" r="9"/>
+        <text class="val" x="726" y="103">28.5% <tspan>plain</tspan></text>
+        <g data-r="1">
+          <path class="cv c-t rv" pathLength="1" d="M250 151 L700 356"/>
+          <circle class="pt c-t" cx="250" cy="151" r="9"/><circle class="pt c-t" cx="700" cy="356" r="9"/>
+          <text class="val" x="726" y="356">25.0% <tspan>ResNet</tspan></text>
+        </g>
+      </svg>
+    </div>
+    <div class="cite">ImageNet validation, top-1 error (He et al. 2015, Table 2). Same depth and parameters; only the shortcuts differ.</div>
+  </section>
+
+  <!-- 11 · 152 LAYERS, to the same scale as the earlier winners -->
+  <section class="slide" data-sec="Results" id="s-deep">
+    <div class="head"><div class="kicker">The result</div><h2>So they went to <em>152 layers</em></h2></div>
+    <div class="fill">
+      <svg viewBox="0 0 1340 470" width="1340" height="470" role="img" aria-label="Depth to scale: AlexNet 8 layers, VGG 19, GoogLeNet 22, ResNet 152 layers with 3.57% top-5 error">
+        <text class="nm" x="215" y="32">AlexNet</text><rect x="238" y="10" width="53.5" height="44" fill="url(#tk7)"/>
+        <text class="val" x="308" y="32">8 <tspan>layers · 16.4%</tspan></text>
+        <text class="nm" x="215" y="112">VGG</text><rect x="238" y="90" width="130.5" height="44" fill="url(#tk7)"/>
+        <text class="val" x="385" y="112">19 <tspan>layers · 7.3%</tspan></text>
+        <text class="nm" x="215" y="192">GoogLeNet</text><rect x="238" y="170" width="151.5" height="44" fill="url(#tk7)"/>
+        <text class="val" x="406" y="192">22 <tspan>layers · 6.7%</tspan></text>
+        <text class="nm" data-r="1" x="215" y="305">ResNet</text>
+        <rect class="wipe" data-r="1" x="238" y="270" width="1061.5" height="70" fill="url(#tk7t)"/>
+        <text class="hero" data-r="1" x="238" y="410">152 layers</text>
+        <text class="val e" data-r="1" x="1300" y="394">3.57% <tspan>top-5 error</tspan></text>
+        <text class="u e" data-r="1" x="1300" y="432">1st place · ImageNet 2015</text>
+      </svg>
+    </div>
+    <div class="cite">ImageNet challenge (ILSVRC), top-5 error.</div>
+  </section>
+
+  <!-- 12 · LEGACY -->
+  <section class="slide" data-sec="Legacy" id="s-legacy">
+    <div class="head"><div class="kicker">The legacy</div><h2>The shortcut is <em>everywhere</em> now</h2></div>
+    <div class="fill col" style="gap:50px">
+      <svg viewBox="0 0 1240 330" width="1240" height="330" role="img" aria-label="One Transformer layer: a shortcut around the attention step and another around the feed-forward step">
+        <path class="ln" d="M90 200 H1190" marker-end="url(#ah)"/>
+        <text class="io ft" x="50" y="200">x</text>
+        <rect class="bx" x="250" y="145" width="200" height="110" rx="14"/><text class="lb" x="350" y="200">attention</text>
+        <rect class="bx" x="690" y="145" width="200" height="110" rx="14"/><text class="lb" x="790" y="200">feed-forward</text>
+        <path class="sk" d="M170 200 V90 Q170 60 200 60 H530 Q560 60 560 90 V168" marker-end="url(#ah-t)"/>
+        <path class="sk" d="M620 200 V90 Q620 60 650 60 H970 Q1000 60 1000 90 V168" marker-end="url(#ah-t)"/>
+        <g class="plus" transform="translate(560 200)"><circle r="26"/><path d="M-12 0H12M0-12V12"/></g>
+        <g class="plus" transform="translate(1000 200)"><circle r="26"/><path d="M-12 0H12M0-12V12"/></g>
+        <text class="lb" x="620" y="308">one Transformer layer: two shortcuts</text>
+      </svg>
+      <div class="chips" data-r="1"><span>GPT</span><span>Vision Transformers</span><span>AlphaGo Zero</span><span>Diffusion models</span></div>
+    </div>
+  </section>
+
+  <!-- 13 · THANKS -->
+  <section class="slide thanks" data-sec="Thank you" id="s-thanks">
+    <div class="kicker">One line to take home</div>
+    <div class="eq"><span>y</span><span>=</span><span class="p">F(x)</span><span>+</span><span class="t">x</span></div>
+    <p class="lead dim">Learn the change. Keep the shortcut.</p>
+    <h1>Questions?</h1>
+    <div class="cite">He, Zhang, Ren, Sun. Deep Residual Learning for Image Recognition. CVPR 2016.</div>
+  </section>
+
+  <div id="hud"><span id="sec"></span><div id="track"></div><span id="popen" title="script window (P)" onclick="openPresenter()">P script</span><span id="clock" title="talk timer (T resets)">00:00</span><span id="num"></span></div>
+</div>
+
+<script>
+// ---------- deck: scale, navigation, HUD ----------
+// ?presenter = the script window, ?embed = a silent preview inside it; the plain page is the slides window
+const QS = new URLSearchParams(location.search), PRESENTER = QS.has('presenter'), EMBED = QS.has('embed');
+if (EMBED) document.body.classList.add('embed');
+const LIMIT_S = 10 * 60;             // talk length: the clocks turn amber 2 minutes before it and red after it
+const fmt = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const stage = document.getElementById('stage'), slides = [...document.querySelectorAll('.slide')];
+const track = document.getElementById('track');
+let cur = 0, stepN = 0, t0 = null;   // stepN = presses used inside the current slide
+function fit() { const s = Math.min(innerWidth / 1600, innerHeight / 900); stage.style.transform = `scale(${s}) translate(-50%,-50%)`; }
+addEventListener('resize', fit); fit();
+slides.forEach((_, i) => { const t = document.createElement('i'); t.title = 'Slide ' + (i + 1); t.onclick = () => go(i); track.appendChild(t); });
+
+// slide 9: ResNet-34's 16 blocks, from the stage table [blocks, channels, feature-map size, drawn height, fill]
+document.getElementById('net-blocks').innerHTML = (() => {
+  let x = 150, h = '';
+  [[3, 64, 56, 190, '#22393c'], [4, 128, 28, 150, '#264f4d'], [6, 256, 14, 110, '#2b6960'], [3, 512, 7, 74, '#318877']].forEach(([n, ch, px, bh, fill], s) => {
+    const x0 = x, top = 170 - bh / 2;
+    for (let i = 0; i < n; i++, x += 56)    // dashed shortcut = the first block of a stage, where the shortcut resizes x too
+      h += `<rect class="bx" x="${x}" y="${top}" width="44" height="${bh}" rx="8" style="fill:${fill};stroke:var(--teal)"/><path class="sk thin${s && !i ? ' dash' : ''}" d="M${x - 4} ${top - 8} Q${x + 22} ${top - 46} ${x + 48} ${top - 8}"/>`;
+    const mid = (x0 + x - 12) / 2;
+    h += `<text class="tx" x="${mid}" y="318">${n} blocks</text><text class="lb" x="${mid}" y="352">${ch} channels</text><text class="lb" x="${mid}" y="382">${px} × ${px}</text>`;
+    x += 26;
+  });
+  return h;
+})();
+
+// press-through: every slide gets as many presses as its highest data-r / data-on number
+const maxStep = s => Math.max(0, ...[...s.querySelectorAll('[data-r],[data-on]')].flatMap(e => (e.dataset.r ?? e.dataset.on).split(' ').map(Number)));
+function paint(s, n) {
+  s.dataset.step = n;
+  s.querySelectorAll('[data-r]').forEach(e => e.classList.toggle('in', +e.dataset.r <= n));
+  s.querySelectorAll('[data-on]').forEach(e => e.classList.toggle('in', e.dataset.on.split(' ').includes(String(n))));
+}
+function step() { if (stepN >= maxStep(slides[cur])) return false; paint(slides[cur], ++stepN); return true; }   // true if the press was used here
+function go(n) {
+  n = Math.max(0, Math.min(slides.length - 1, n));
+  slides[cur].classList.remove('on'); cur = n; slides[cur].classList.add('on');
+  [...track.children].forEach((t, i) => t.className = i < cur ? 'seen' : i === cur ? 'now' : '');
+  document.getElementById('sec').textContent = slides[cur].dataset.sec;
+  document.getElementById('num').textContent = `${cur + 1} / ${slides.length}`;
+  history.replaceState(null, '', '#' + (cur + 1));
+  if (cur > 0 && t0 === null) t0 = Date.now();
+  stepN = 0; paint(slides[cur], 0);
+  window.onDeck?.();
+}
+function forward() { if (step()) window.onDeck?.(); else go(cur + 1); }
+addEventListener('keydown', e => {
+  if (PRESENTER || EMBED) return;
+  if (['ArrowRight', 'PageDown', ' ', 'Enter'].includes(e.key)) { e.preventDefault(); forward(); }
+  else if (['ArrowLeft', 'PageUp', 'Backspace'].includes(e.key)) { e.preventDefault(); go(cur - 1); }
+  else if (e.key === 'Home') go(0); else if (e.key === 'End') go(slides.length - 1);
+  else if (e.key === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else if (e.key === 'p' || e.key === 'P') openPresenter();
+  else if (e.key === 't') t0 = Date.now();
+});
+addEventListener('click', e => { if (PRESENTER || EMBED || e.target.closest('button,a,i,#popen,#presenter')) return; if (e.clientX > innerWidth / 2) forward(); else go(cur - 1); });
+setInterval(() => {
+  const c = document.getElementById('clock'); if (t0 === null) return;
+  const s = Math.floor((Date.now() - t0) / 1000); c.textContent = `${String(s / 60 | 0).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  c.className = s >= LIMIT_S ? 'over' : s >= LIMIT_S - 120 ? 'warn' : '';
+}, 500);
+// the PDF shows every slide at its last press
+addEventListener('beforeprint', () => slides.forEach(s => paint(s, maxStep(s))));
+addEventListener('afterprint', () => slides.forEach((s, i) => paint(s, i === cur ? stepN : 0)));
+
+// ---------- speaker script: one entry per slide, one string per press step ("\n" = new paragraph) ----------
+// Text in (parentheses) is a stage direction: shown, not counted.
+const SCRIPT = [
+  { id: 'title', title: 'Title', steps: [
+    "This is ResNet, the residual network, from Kaiming He and his colleagues at Microsoft Research in 2015. One small idea, a shortcut around the layers, made it possible to train networks more than a hundred layers deep.\nI'll show you the problem it solved, the idea itself, and why it works."] },
+  { id: 'human', title: 'Why ResNet matters', steps: [
+    "Before we start, here is why this paper matters. These are the winners of the ImageNet challenge, by year. The bar is the top-5 error. The dashed line is a human: about 5 percent. From 2012 on, convolutional networks pushed the error down every year, but none of them got below that line.",
+    "Then, in 2015, ResNet: 3.6 percent. The first winner to beat the human estimate. And the winners after it build on the same idea. So how did it get there?"] },
+  { id: 'depth', title: 'Depth was winning', steps: [
+    "First, the setup. Between 2012 and 2014, the networks that did best on ImageNet kept getting deeper. AlexNet had 8 layers. VGG had 19. GoogLeNet had 22. And every time, the error went down.",
+    "So the obvious next move was: just keep adding layers."] },
+  { id: 'worse', title: 'Deeper got worse', steps: [
+    "But that didn't work. Here are two plain networks, one with 20 layers and one with 56. The deeper one ends up with the higher error.",
+    "And look at the axis: this is training error. If the deep network were overfitting, it would do better on the training data, not worse. So this is something else. The deeper network is simply harder to train. The paper calls this the degradation problem."] },
+  { id: 'vanish', title: 'Vanishing gradient', steps: [
+    "Why is the deeper one harder to train? Look at how a network learns. The error at the end, the loss, sends a gradient backwards through every layer, and each layer passes on a slightly smaller signal than it got. The bars show it: big near the loss, almost nothing by the time it reaches the first layers.",
+    "In math, the gradient at the start is a product: one factor per layer. Multiply many numbers smaller than one and you get almost zero. So the early layers barely change, and the deep network stops learning. That is the vanishing gradient problem.\n(Optional, if asked: batch normalization softens this a lot, and the paper argues their deep nets still trained worse anyway. Either way, the fix is the same.)"] },
+  { id: 'idea', title: 'The residual block', steps: [
+    "So here is the idea. Normally, a couple of layers take an input x and have to produce the whole output. Call it H of x.",
+    "ResNet adds a shortcut. The input skips around the layers and is added back at the end. Now the layers only have to learn the difference between the input and the output we want. That difference is the residual, F of x, and the block outputs F of x plus x.",
+    "And doing nothing is now easy. If the best thing this block can do is leave x alone, the layers just push their weights toward zero, and x passes straight through."] },
+  { id: 'why', title: 'Why it works', steps: [
+    "There's a second reason it works. Unroll the network, and the shortcuts line up into one straight road from the input to the loss. Each block is only a side trip that adds something to it. So the signal flows forward without being reshaped at every step, and the gradient flows back the same way. Part of it also goes back through the layers, the purple dots, and joins the road again where the block split off. So each block adds its own share on top of the straight road.",
+    "You can see it in the math. The gradient through a block is one plus the gradient of the layers. That one is the shortcut. Even when the layers pass back almost nothing, the one is still there, so the early layers keep getting a learning signal."] },
+  { id: 'block', title: 'Inside a block', steps: [
+    "What is inside a block? In the basic version, two three-by-three convolutions, each followed by batch normalization, with a ReLU in between and another after the addition. The shortcut itself adds no parameters.",
+    "For the deeper networks, 50 layers and up, they use a bottleneck. A one-by-one convolution squeezes the channels down, the three-by-three works on that smaller version, and another one-by-one expands it back. Three layers for about the cost of two."] },
+  { id: 'net', title: 'The whole network', steps: [
+    "Then you just stack them. This is ResNet-34. One convolution and a pooling layer at the start, then 16 blocks in four stages: three, four, six and three. Average pooling and one fully connected layer at the end. 16 blocks of two layers, plus the first and the last, makes 34.",
+    "Between stages the image gets half as big and the number of channels doubles, from 64 up to 512. At those points the shapes no longer match, so the dashed shortcuts resize x as well, usually with a one-by-one convolution."] },
+  { id: 'result', title: 'Plain against ResNet', steps: [
+    "Does it work? Here is the plain network again, now on ImageNet. Going from 18 to 34 layers, the error goes up. The same problem as before.",
+    "Add the shortcuts and change nothing else, same depth, same number of parameters, and the 34-layer network is clearly better: 25 percent error against 28 and a half."] },
+  { id: 'deep', title: '152 layers', steps: [
+    "So they kept going. Here are the earlier networks again, drawn to scale.",
+    "And this is ResNet: 152 layers, about seven times deeper than the winner of the year before. It won ImageNet in 2015 with a top-5 error of 3.57 percent. They also trained a network with over a thousand layers, just to show that it trains."] },
+  { id: 'legacy', title: 'The legacy', steps: [
+    "The idea outlived the network. This is one layer of a Transformer, the architecture behind today's language models. It has two shortcuts: one around attention, and one around the feed-forward step.",
+    "GPT, vision transformers, AlphaGo Zero, diffusion models: all of them rely on residual connections. The ResNet paper is one of the most cited papers of this century."] },
+  { id: 'thanks', title: 'Take-home', steps: [
+    "So, one line to take home. Don't make the layers learn the whole output. Let them learn the change, and keep a shortcut for everything else.\nThank you. I'm happy to take questions."] },
+];
+console.assert(SCRIPT.length === slides.length, 'one SCRIPT entry per slide', SCRIPT.length, slides.length);
+SCRIPT.forEach((d, i) => console.assert(d.steps.length === maxStep(slides[i]) + 1, 'one script step per press', d.id));
+
+const WPS = 130 / 60, CLICK_S = 1;   // 130 words a minute
+const words = t => t.replace(/\([^)]*\)/g, '').split(/\s+/).filter(Boolean).length;
+let TARGET = [], TOTAL_S = 0, TOTAL_W = 0;
+function retime() {                                       // target time at the start of every (slide, step)
+  TARGET = []; let acc = 0; TOTAL_W = 0;
+  SCRIPT.forEach((d, i) => {
+    const w = d.steps.map(words); TOTAL_W += w.reduce((a, b) => a + b, 0);
+    TARGET[i] = d.steps.map((_, k) => { const at = acc; acc += w[k] / WPS + (k ? CLICK_S : 0); return at; });
+  });
+  TOTAL_S = acc;
+}
+const ORIG = SCRIPT.map(d => d.steps.slice()), SCRIPT_KEY = 'resnet-script';
+try { const o = JSON.parse(localStorage.getItem(SCRIPT_KEY) || '{}');
+  SCRIPT.forEach(d => { const v = o[d.id]; if (Array.isArray(v) && v.length === d.steps.length && v.every(x => typeof x === 'string')) d.steps = v.slice(); });
+} catch (e) {}
+retime();
+
+// ---------- the two windows: the slides window decides, the script window asks and mirrors ----------
+let peer = null;
+const post = m => { try { if (peer && !peer.closed) peer.postMessage(Object.assign({ deck: 'resnet' }, m), '*'); } catch (e) {} };
+window.onDeck = () => post({ state: { i: cur, k: stepN } });
+function openPresenter() { peer = window.open(location.pathname + '?presenter', 'resnet-script', 'width=1300,height=820'); }
+addEventListener('message', e => {
+  const d = e.data; if (!d || d.deck !== 'resnet') return;
+  if (EMBED) { if (d.show != null) {           // a preview: show the slide, then replay its presses
+      if (d.show !== cur || (d.k || 0) < stepN) go(d.show);
+      while (stepN < (d.k || 0) && step()); } return; }
+  peer = e.source;
+  if (PRESENTER) { if (d.state) renderPresenter(d.state); return; }
+  if (d.hello) onDeck();
+  else if (d.cmd === 'next') forward(); else if (d.cmd === 'prev') go(cur - 1); else if (d.cmd === 'goto') go(d.i);
+});
+
+// ---------- script window ----------
+if (PRESENTER) {
+  document.body.classList.add('presenter');
+  document.body.insertAdjacentHTML('beforeend', `<div id="presenter">
+    <header><div class="pnum"><b id="p-num">01</b> / ${slides.length} · <span id="p-title"></span></div>
+      <div class="pclock"><span id="p-elapsed">0:00</span><span class="of">/ ${fmt(LIMIT_S)}</span><span id="p-pace"></span></div>
+      <div class="pbtns"><button id="p-start">Start timer (T)</button><button id="p-reset">Reset (R)</button><button id="p-small">A−</button><button id="p-big">A+</button><button id="p-edit">✎ Edit script (E)</button><button id="p-undo" hidden></button></div></header>
+    <main><div id="p-script"></div><div id="p-guide"></div>
+      <aside><div class="plabel">Current</div><div class="pv"><iframe id="pv-now" title="Current slide" tabindex="-1"></iframe></div>
+        <div class="plabel">Next slide</div><div class="pv"><iframe id="pv-next" title="Next slide" tabindex="-1"></iframe></div>
+        <div class="plabel">Pace</div><div id="p-target"></div><div class="plabel">Whole talk</div><div id="p-total"></div>
+        <div class="plabel">Keys</div><div class="pkeys">→, Space or PgDn: next · ← or PgUp: back<br>T: start or pause the timer · R: reset<br>E: edit the script (Esc: done)<br>Click a slide heading to jump there</div></aside></main>
+    <footer><button id="p-prev">◀ Back</button><div id="p-bar"></div><button id="p-fwd">Next ▶</button></footer>
+    <div id="p-alone" hidden>Open this window from the slides: press <b>P</b> there.</div></div>`);
+  const $p = q => document.querySelector(q), base = location.pathname + '?embed';
+  $p('#pv-now').src = base + '#1'; $p('#pv-next').src = base + '#2';
+  let state = { i: 0, k: 0 }, editing = false, t0p = null, held = 0, pfs = 28;
+  const elapsed = () => held + (t0p ? (performance.now() - t0p) / 1000 : 0);
+  const send = m => post(m);
+  function build() {                                    // the whole talk in one column; navigation only changes classes
+    const box = $p('#p-script'); box.innerHTML = '';
+    SCRIPT.forEach((d, i) => {
+      box.insertAdjacentHTML('beforeend', `<h4 data-i="${i}">Slide ${String(i + 1).padStart(2, '0')} · ${d.title}</h4>`);
+      d.steps.forEach((t, k) => {
+        if (k) box.insertAdjacentHTML('beforeend', `<div class="click" data-i="${i}" data-k="${k}">CLICK ▸</div>`);
+        t.split('\n').forEach(par => { const p = document.createElement('p'); p.dataset.i = i; p.dataset.k = k;
+          p.innerHTML = par.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\(([^)]*)\)/g, '<span class="stage">($1)</span>'); box.append(p); });
+      });
+    });
+    box.querySelectorAll('h4').forEach(h => h.onclick = () => send({ cmd: 'goto', i: +h.dataset.i }));
+    markEdited(); setEditing(editing);
+  }
+  function renderPresenter(s) {
+    if (s) state = s;
+    const { i } = state, d = SCRIPT[i], k = Math.min(state.k, d.steps.length - 1);
+    $p('#p-num').textContent = String(i + 1).padStart(2, '0'); $p('#p-title').textContent = d.title;
+    const box = $p('#p-script');
+    box.querySelectorAll('[data-i]').forEach(el => {
+      const a = +el.dataset.i, b = el.dataset.k == null ? -1 : +el.dataset.k;
+      el.classList.remove('done', 'now', 'todo');
+      if (el.tagName === 'H4') { if (a <= i) el.classList.add(a === i ? 'now' : 'done'); }
+      else el.classList.add(a < i || (a === i && b < k) ? 'done' : a === i && b === k ? 'now' : 'todo');
+    });
+    const now = box.querySelector('p.now'); if (now && !editing) box.scrollTo({ top: now.offsetTop - box.clientHeight * 0.28, behavior: 'smooth' });
+    $p('#pv-now').contentWindow?.postMessage({ deck: 'resnet', show: i, k: state.k }, '*');
+    $p('#pv-next').contentWindow?.postMessage({ deck: 'resnet', show: Math.min(i + 1, slides.length - 1) }, '*');
+    $p('#p-bar').style.setProperty('--p', ((i + 1) / slides.length * 100) + '%');
+    const slideS = (TARGET[i + 1]?.[0] ?? TOTAL_S) - TARGET[i][0];
+    $p('#p-target').innerHTML = `This slide: about ${fmt(slideS)}<br>You should be at ${fmt(TARGET[i][k])} now`;
+    $p('#p-total').innerHTML = `${TOTAL_W} words · about ${fmt(TOTAL_S)} at 130 words a minute`;
+    clock();
+  }
+  function clock() {
+    const e = elapsed(), el = $p('#p-elapsed'), pace = $p('#p-pace'), d = e - TARGET[state.i][Math.min(state.k, SCRIPT[state.i].steps.length - 1)];
+    el.textContent = fmt(e); el.className = e > LIMIT_S ? 'over' : e > LIMIT_S - 120 ? 'warn' : '';
+    if (!t0p && e === 0) { pace.textContent = ''; pace.className = ''; }
+    else if (d > 15) { pace.textContent = fmt(d) + ' behind'; pace.className = 'late'; }
+    else if (d < -15) { pace.textContent = fmt(-d) + ' ahead'; pace.className = 'early'; }
+    else { pace.textContent = 'on pace'; pace.className = 'ok'; }
+  }
+  setInterval(clock, 500);
+  const toggleTimer = () => { if (t0p) { held = elapsed(); t0p = null; } else t0p = performance.now(); $p('#p-start').textContent = t0p ? 'Pause timer (T)' : 'Start timer (T)'; clock(); };
+  const resetTimer = () => { t0p = null; held = 0; $p('#p-start').textContent = 'Start timer (T)'; clock(); };
+  function markEdited() {
+    let n = 0;
+    SCRIPT.forEach((d, i) => d.steps.forEach((t, k) => { const e = t !== ORIG[i][k]; n += e;
+      $p('#p-script').querySelectorAll(`p[data-i="${i}"][data-k="${k}"]`).forEach(p => p.classList.toggle('edited', e)); }));
+    const u = $p('#p-undo'); u.hidden = !n; u.textContent = `Undo ${n} edit${n === 1 ? '' : 's'}`;
+  }
+  function setEditing(on) {
+    editing = on;
+    $p('#p-script').querySelectorAll('p').forEach(p => p.contentEditable = on ? 'plaintext-only' : 'false');
+    $p('#p-edit').textContent = on ? '✓ Done editing (Esc)' : '✎ Edit script (E)'; $p('#presenter').classList.toggle('editing', on);
+    if (!on && document.activeElement?.isContentEditable) document.activeElement.blur();
+  }
+  function onEdit(e) {                                  // a step is all its paragraphs, joined by "\n"
+    const p = e.target.closest?.('p'); if (!p) return; const i = +p.dataset.i, k = +p.dataset.k;
+    SCRIPT[i].steps[k] = [...$p('#p-script').querySelectorAll(`p[data-i="${i}"][data-k="${k}"]`)].map(x => x.textContent.replace(/\s+/g, ' ').trim()).join('\n');
+    const o = {}; SCRIPT.forEach((d, j) => { if (d.steps.some((t, m) => t !== ORIG[j][m])) o[d.id] = d.steps; });
+    try { localStorage.setItem(SCRIPT_KEY, JSON.stringify(o)); } catch (err) {}
+    retime(); markEdited(); renderPresenter();
+  }
+  $p('#p-script').addEventListener('input', onEdit);
+  $p('#p-undo').onclick = () => { if (!confirm('Undo all script edits and go back to the script in the file?')) return;
+    SCRIPT.forEach((d, i) => d.steps = ORIG[i].slice()); try { localStorage.removeItem(SCRIPT_KEY); } catch (e) {} retime(); build(); renderPresenter(); };
+  const font = d => { pfs = Math.max(18, Math.min(48, pfs + d)); $p('#presenter').style.setProperty('--pfs', pfs + 'px'); };
+  $p('#p-small').onclick = () => font(-2); $p('#p-big').onclick = () => font(2);
+  $p('#p-start').onclick = toggleTimer; $p('#p-reset').onclick = resetTimer; $p('#p-edit').onclick = () => setEditing(!editing);
+  $p('#p-prev').onclick = () => send({ cmd: 'prev' }); $p('#p-fwd').onclick = () => send({ cmd: 'next' });
+  addEventListener('keydown', e => {
+    if (e.target.isContentEditable) { if (e.key === 'Escape') setEditing(false); else if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key;
+    if (['ArrowRight', ' ', 'PageDown', 'ArrowDown'].includes(k)) { e.preventDefault(); send({ cmd: 'next' }); }
+    else if (['ArrowLeft', 'PageUp', 'ArrowUp'].includes(k)) { e.preventDefault(); send({ cmd: 'prev' }); }
+    else if (k === 'Home') send({ cmd: 'goto', i: 0 }); else if (k === 'End') send({ cmd: 'goto', i: slides.length - 1 });
+    else if (k === 't' || k === 'T') toggleTimer(); else if (k === 'r' || k === 'R') resetTimer();
+    else if (k === 'e' || k === 'E') setEditing(!editing); else if (k === 'Escape' && editing) setEditing(false);
+  });
+  build(); renderPresenter();
+  if (window.opener) { peer = window.opener; post({ hello: true }); } else $p('#p-alone').hidden = false;
+}
+
+go((parseInt(location.hash.slice(1)) || 1) - 1);
+</script>
+</body>
+</html>
